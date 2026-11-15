@@ -711,11 +711,16 @@ fn wcs_node_pitch_dead_zones(
 ///   node, carrying the mount's params; the node's per-node record in the
 ///   weapon-control-system component (`wcs_pitch_dead_zones`) supplies its
 ///   `pitchDeadZones`.
+///
+/// `component_type` is the slot the component fills; its mounts carry the
+/// slot's [`WeaponKind`] (lasers, wave emitters).
 fn extract_mounts(
     ship_data: &BTreeMap<HashableValue, Value>,
     component_name: &str,
+    component_type: keys::ComponentType,
     wcs_pitch_dead_zones: &HashMap<String, Vec<[f32; 4]>>,
 ) -> Vec<MountPoint> {
+    let kind = WeaponKind::from_component_type(component_type);
     let Some(comp_data) = ship_data.get(&pk(component_name)).and_then(|v| v.dict_or_object_dict()) else {
         return Vec::new();
     };
@@ -732,13 +737,16 @@ fn extract_mounts(
             };
             let mount_inner = mount_dict.inner();
             if key_str.starts_with(keys::HP_PREFIX) {
-                return mount_point_from_dict(key_str, &mount_inner, None).into_iter().collect();
+                return mount_point_from_dict(key_str, &mount_inner, None)
+                    .map(|m| m.with_kind(kind))
+                    .into_iter()
+                    .collect();
             }
             mount_node_list(&mount_inner)
                 .into_iter()
                 .filter_map(|node| {
                     let pdz = wcs_pitch_dead_zones.get(&node);
-                    mount_point_from_dict(node, &mount_inner, pdz)
+                    mount_point_from_dict(node, &mount_inner, pdz).map(|m| m.with_kind(kind))
                 })
                 .collect()
         })
@@ -988,7 +996,7 @@ fn build_ship(ship_data: &BTreeMap<HashableValue, Value>) -> Vehicle {
         // Extract mount points for all model component types.
         for ct in keys::ComponentType::ALL {
             if let Some(comp_name) = config.component_names.get(ct) {
-                let mounts = extract_mounts(ship_data, comp_name, &wcs_pitch_dead_zones);
+                let mounts = extract_mounts(ship_data, comp_name, *ct, &wcs_pitch_dead_zones);
                 if !mounts.is_empty() {
                     config.mounts_by_type.insert(*ct, ComponentMounts::new(comp_name.clone(), mounts));
                 }
@@ -996,10 +1004,10 @@ fn build_ship(ship_data: &BTreeMap<HashableValue, Value>) -> Vehicle {
         }
 
         // Extract mount points for alternative components (non-default selections).
-        for alternatives in config.component_alternatives.values() {
+        for (ct, alternatives) in config.component_alternatives.iter() {
             for alt_name in alternatives.iter().skip(1) {
                 // Skip the first (default) since it is already in mounts_by_type.
-                let mounts = extract_mounts(ship_data, alt_name, &wcs_pitch_dead_zones);
+                let mounts = extract_mounts(ship_data, alt_name, *ct, &wcs_pitch_dead_zones);
                 if !mounts.is_empty() {
                     config.alternative_mounts.insert(alt_name.clone(), ComponentMounts::new(alt_name.clone(), mounts));
                 }
@@ -1648,5 +1656,265 @@ impl GameMetadataProvider {
         let projectile = param.projectile()?;
         let name = param.name().to_string();
         Some(projectile.to_shell_info(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GameParams-shaped pickled data from a JSON literal (dicts, lists,
+    /// strings, numbers), as `GameParams.data` decodes to.
+    fn to_pickle(v: &serde_json::Value) -> Value {
+        match v {
+            serde_json::Value::Null => Value::None,
+            serde_json::Value::Bool(b) => Value::Bool(*b),
+            serde_json::Value::Number(n) => match n.as_i64() {
+                Some(i) => Value::I64(i),
+                None => Value::F64(n.as_f64().unwrap_or(0.0)),
+            },
+            serde_json::Value::String(s) => Value::String(s.clone().into()),
+            serde_json::Value::Array(a) => Value::List(a.iter().map(to_pickle).collect::<Vec<_>>().into()),
+            serde_json::Value::Object(o) => Value::Dict(
+                o.iter()
+                    .map(|(k, v)| (HashableValue::String(k.clone().into()), to_pickle(v)))
+                    .collect::<BTreeMap<_, _>>()
+                    .into(),
+            ),
+        }
+    }
+
+    fn ship_dict(v: serde_json::Value) -> BTreeMap<HashableValue, Value> {
+        to_pickle(&v).dict_or_object_dict().expect("ship literal is a dict").inner().clone()
+    }
+
+    /// One node-list weapon component (`Gun_1.nodes`), trimmed from
+    /// build 13533378.
+    fn node_list_gun(model: &str, species: &str, nodes: &[&str], ammo: &str) -> serde_json::Value {
+        serde_json::json!({
+            "Gun_1": {
+                "model": model,
+                "nodes": nodes,
+                "ammoList": [ammo],
+                "horizSector": [-130.0, 130.0],
+                "miscFilter": [],
+                "pitchDeadZones": [],
+                "armor": {"65580": 12.0},
+                "typeinfo": {"nation": "Events", "species": species, "type": "Gun"}
+            },
+            "maxDist": 9000.0
+        })
+    }
+
+    /// `PXSD103_Oland_H2020`, trimmed: three hull modules, each riding with
+    /// the `_PrimaryWeapons` module at its chain depth (charge laser, wave
+    /// emitter, axis laser at `HP_XGS_1`) and a node-list secondary battery.
+    fn oland_h2020() -> BTreeMap<HashableValue, Value> {
+        let mut ship = serde_json::json!({
+            "level": 10,
+            "group": "disabled",
+            "ShipAbilities": null,
+            "ShipUpgradeInfo": {
+                "PXUH171_Oland_H2020_A": {"ucType": "_Hull", "prev": "", "branchId": 0,
+                    "components": {"hull": ["A_Hull"], "wcs": ["ABC_WeaponControlSystem"]}},
+                "PXUH172_Oland_H2020_B": {"ucType": "_Hull", "prev": "PXUH171_Oland_H2020_A", "branchId": 0,
+                    "components": {"hull": ["B_Hull"], "wcs": ["ABC_WeaponControlSystem"]}},
+                "PXUH173_Oland_H2020_C": {"ucType": "_Hull", "prev": "PXUH172_Oland_H2020_B", "branchId": 0,
+                    "components": {"hull": ["C_Hull"], "wcs": ["ABC_WeaponControlSystem"]}},
+                "PXUM171_Oland_H2020_A": {"ucType": "_PrimaryWeapons", "prev": "", "branchId": 0,
+                    "components": {"chargeLasers": ["A_Lasers"]}},
+                "PXUM172_Oland_H2020_B": {"ucType": "_PrimaryWeapons", "prev": "PXUM171_Oland_H2020_A", "branchId": 0,
+                    "components": {"waves": ["A_WaveArtillery"]}},
+                "PXUM173_Oland_H2020_C": {"ucType": "_PrimaryWeapons", "prev": "PXUM172_Oland_H2020_B", "branchId": 0,
+                    "components": {"axisLaser": ["Y_Lasers"]}},
+                "PXUN171_Oland_H2020_A": {"ucType": "_SecondaryWeapons", "prev": "", "branchId": 0,
+                    "components": {"atba": ["A1_ATBA"]}}
+            },
+            "A_Hull": {"model": "content/gameplay/events/ship/destroyer/XSD009_Oland_Protos_green/XSD009_Oland_Protos_green.model", "visibilityFactor": 7.0},
+            "B_Hull": {"model": "content/gameplay/events/ship/destroyer/XSD008_Oland_Protos_red/XSD008_Oland_Protos_red.model", "visibilityFactor": 7.0},
+            "C_Hull": {"model": "content/gameplay/events/ship/destroyer/XSD010_Oland_Protos_blue/XSD010_Oland_Protos_blue.model", "visibilityFactor": 7.0},
+            "ABC_WeaponControlSystem": {
+                "ArtilleryNodes": {"HP_XGS_1": {"horizSector": [-130.0, 130.0], "vertSector": [-4.0, 15.0],
+                    "deadZone": [], "pitchDeadZones": [[-10.0, 10.0, 3.0, 15.0]], "position": [0.0, 1.0]}},
+                "ATBANodes": {
+                    "HP_XGM_1": {"horizSector": [-145.0, 145.0], "pitchDeadZones": []},
+                    "HP_XGM_2": {"horizSector": [-145.0, 145.0], "pitchDeadZones": []}
+                }
+            }
+        });
+        let obj = ship.as_object_mut().unwrap();
+        obj.insert(
+            "A_Lasers".into(),
+            node_list_gun(
+                "content/gameplay/events/gun/secondary/XGS246_Protoss_Add_Gun_2/XGS246_Protoss_Add_Gun_2.model",
+                "Main",
+                &["HP_XGS_1"],
+                "PXPL004_ChargeLaser_Oland_H2020",
+            ),
+        );
+        obj.insert(
+            "A_WaveArtillery".into(),
+            node_list_gun(
+                "content/gameplay/events/gun/secondary/XGS247_Protoss_Add_Gun_3/XGS247_Protoss_Add_Gun_3.model",
+                "Torpedo",
+                &["HP_XGS_1"],
+                "PXPW004_SectorWaveOland_2020",
+            ),
+        );
+        obj.insert(
+            "Y_Lasers".into(),
+            node_list_gun(
+                "content/gameplay/events/gun/secondary/XGS245_Protoss_Add_Gun_1/XGS245_Protoss_Add_Gun_1.model",
+                "Main",
+                &["HP_XGS_1"],
+                "PXPL006_AxisLaser_Oland_H2020",
+            ),
+        );
+        obj.insert(
+            "A1_ATBA".into(),
+            node_list_gun(
+                "content/gameplay/events/gun/main/XGM248_Protoss_Main_Gun_1/XGM248_Protoss_Main_Gun_1.model",
+                "Secondary",
+                &["HP_XGM_1", "HP_XGM_2"],
+                "PXPA225_OLAND_SECONDARY",
+            ),
+        );
+        ship_dict(ship)
+    }
+
+    fn hull<'a>(vehicle: &'a Vehicle, upgrade: &str) -> &'a HullUpgradeConfig {
+        vehicle.hull_upgrades().and_then(|h| h.get(upgrade)).unwrap_or_else(|| panic!("hull upgrade {upgrade}"))
+    }
+
+    fn mounts_of(config: &HullUpgradeConfig, ct: keys::ComponentType) -> Vec<&MountPoint> {
+        config.mounts_by_type.get(&ct).map(|cm| cm.mounts().iter().collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn halloween_weapon_components_are_placed_per_hull() {
+        let vehicle = build_ship(&oland_h2020());
+
+        // Each hull takes the `_PrimaryWeapons` module at its chain depth.
+        let cases = [
+            (
+                "PXUH171_Oland_H2020_A",
+                keys::ComponentType::ChargeLasers,
+                "A_Lasers",
+                "XGS246",
+                MountSpecies::Main,
+                WeaponKind::ChargeLaser,
+            ),
+            (
+                "PXUH172_Oland_H2020_B",
+                keys::ComponentType::Waves,
+                "A_WaveArtillery",
+                "XGS247",
+                MountSpecies::Torpedo,
+                WeaponKind::Wave,
+            ),
+            (
+                "PXUH173_Oland_H2020_C",
+                keys::ComponentType::AxisLaser,
+                "Y_Lasers",
+                "XGS245",
+                MountSpecies::Main,
+                WeaponKind::AxisLaser,
+            ),
+        ];
+        let weapon_slots =
+            [keys::ComponentType::ChargeLasers, keys::ComponentType::Waves, keys::ComponentType::AxisLaser];
+        for (upgrade, ct, component, asset, species, kind) in cases {
+            let config = hull(&vehicle, upgrade);
+            assert_eq!(config.component_names.get(&ct).map(String::as_str), Some(component), "{upgrade}: {ct:?} slot");
+            let mounts = mounts_of(config, ct);
+            assert_eq!(mounts.len(), 1, "{upgrade}: one {ct:?} mount");
+            let m = mounts[0];
+            assert_eq!(m.hp_name(), "HP_XGS_1");
+            assert!(m.model_path().contains(asset), "{upgrade}: model {}", m.model_path());
+            assert_eq!(m.species(), Some(species));
+            assert_eq!(m.kind(), Some(kind));
+            // The node's weapon-control-system record supplies its pitch dead zones.
+            assert_eq!(m.pitch_dead_zones(), &[[-10.0, 10.0, 3.0, 15.0]]);
+            // The other two weapon slots stay empty on this hull.
+            for other in weapon_slots {
+                if other != ct {
+                    assert!(mounts_of(config, other).is_empty(), "{upgrade}: no {other:?} mounts");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_mounts_on_an_event_hull_carry_no_kind() {
+        let vehicle = build_ship(&oland_h2020());
+        let config = hull(&vehicle, "PXUH171_Oland_H2020_A");
+        let atba = mounts_of(config, keys::ComponentType::Atba);
+        let hps: Vec<&str> = atba.iter().map(|m| m.hp_name()).collect();
+        assert_eq!(hps, ["HP_XGM_1", "HP_XGM_2"]);
+        assert!(atba.iter().all(|m| m.kind().is_none() && m.species() == Some(MountSpecies::Secondary)));
+        // All of the hull's mounts, as the export walks them.
+        let all: Vec<(&str, Option<WeaponKind>)> = config.all_mount_points().map(|m| (m.hp_name(), m.kind())).collect();
+        assert!(all.contains(&("HP_XGS_1", Some(WeaponKind::ChargeLaser))));
+        assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn hp_keyed_phaser_lasers_carry_their_kind() {
+        // `PXSD026_Monaghan.A_Lasers`: phaser lasers keyed by hardpoint in
+        // the `_Hull` module, beside an ordinary torpedo component.
+        let ship = ship_dict(serde_json::json!({
+            "level": 10,
+            "group": "unavailable",
+            "ShipAbilities": null,
+            "ShipUpgradeInfo": {
+                "PXUH016_HULL": {"ucType": "_Hull", "prev": "",
+                    "components": {"hull": ["A_Hull"], "phaserLasers": ["A_Lasers"], "torpedoes": ["A_Torpedoes"]}}
+            },
+            "A_Hull": {"model": "content/gameplay/usa/ship/destroyer/ASD316_Monaghan_1942/ASD316_Monaghan_1942.model", "visibilityFactor": 6.0},
+            "A_Lasers": {
+                "HP_AGM_1": {"model": "content/gameplay/events/gun/main/AGM2006/AGM2006.model",
+                    "typeinfo": {"species": "Main", "type": "Gun"}},
+                "HP_AGM_2": {"model": "content/gameplay/events/gun/main/AGM2006/AGM2006.model",
+                    "typeinfo": {"species": "Main", "type": "Gun"}}
+            },
+            "A_Torpedoes": {
+                "HP_AGT_1": {"model": "content/gameplay/usa/gun/torpedo/AGT022/AGT022.model",
+                    "typeinfo": {"species": "Torpedo", "type": "Gun"}}
+            }
+        }));
+        let vehicle = build_ship(&ship);
+        let config = hull(&vehicle, "PXUH016_HULL");
+        let lasers = mounts_of(config, keys::ComponentType::PhaserLasers);
+        assert_eq!(lasers.len(), 2);
+        assert!(lasers.iter().all(|m| m.kind() == Some(WeaponKind::PhaserLaser)));
+        let torps = mounts_of(config, keys::ComponentType::Torpedoes);
+        assert_eq!(torps.len(), 1);
+        assert_eq!(torps[0].kind(), None);
+    }
+
+    #[test]
+    fn weapon_kind_follows_the_component_type() {
+        let with_kind: Vec<(keys::ComponentType, &str)> = keys::ComponentType::ALL
+            .iter()
+            .filter_map(|ct| WeaponKind::from_component_type(*ct).map(|k| (*ct, k.as_str())))
+            .collect();
+        assert_eq!(
+            with_kind,
+            [
+                (keys::ComponentType::PhaserLasers, "phaser_laser"),
+                (keys::ComponentType::Waves, "wave"),
+                (keys::ComponentType::ChargeLasers, "charge_laser"),
+                (keys::ComponentType::AxisLaser, "axis_laser"),
+            ]
+        );
+        // The new slots are known by their GameParams keys.
+        for (ct, key) in [
+            (keys::ComponentType::Waves, keys::COMP_WAVES),
+            (keys::ComponentType::ChargeLasers, keys::COMP_CHARGE_LASERS),
+            (keys::ComponentType::AxisLaser, keys::COMP_AXIS_LASER),
+        ] {
+            assert_eq!(ct.key(), key);
+            assert!(keys::MODEL_COMPONENT_TYPES.contains(&key));
+        }
     }
 }

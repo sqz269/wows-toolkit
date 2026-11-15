@@ -110,6 +110,10 @@ const FEATURES: &[&str] = &[
     // `export-model --bake-skin-mirror` (batch `shared`): Z-mirror skinned
     // render sets baked into model space with their skin kept.
     "export_model.bake_skin_mirror",
+    // Placements JSON `kind` on laser and wave-emitter mounts
+    // (`phaser_laser` / `charge_laser` / `axis_laser` / `wave`), and the
+    // `waves` / `chargeLasers` / `axisLaser` components placed at all.
+    "export_ship.placements_json.mount_kind",
 ];
 
 /// Schema identifiers emitted in toolkit JSON outputs. Keyed by contract
@@ -202,7 +206,7 @@ mod tests {
     fn contract_count_matches_spec() {
         let caps = build();
         assert_eq!(caps.contracts.len(), 11);
-        assert_eq!(caps.features.len(), 24);
+        assert_eq!(caps.features.len(), 25);
         assert_eq!(caps.schemas.len(), 11);
     }
 

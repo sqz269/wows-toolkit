@@ -442,6 +442,8 @@ enum Commands {
         ///   { instance_id, asset_id, hp_name, scope, category, subcategory,
         ///     species, transform: { matrix: [16 floats, col-major, metres],
         ///     position: [x,y,z] } }
+        /// A laser or wave-emitter mount (event ships) also carries `kind`:
+        /// phaser_laser, charge_laser, axis_laser or wave.
         ///
         /// A ship with a flight deck or a catapult also gets `air_ops_nodes`:
         ///   { hull: [ { name, parent_section, transform } ],

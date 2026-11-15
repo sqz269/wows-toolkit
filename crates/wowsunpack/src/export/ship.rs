@@ -1514,6 +1514,7 @@ impl ShipAssets {
                 armor_transform,
                 mount_armor: mi.mount_armor().cloned(),
                 species: mi.species(),
+                kind: mi.kind(),
                 barrel_pitch,
                 model_path: mi.model_path().to_string(),
                 ammo_list: mi.ammo_list().to_vec(),
@@ -1890,7 +1891,10 @@ impl ShipModelContext {
     /// `torpedoes`, everything else → `accessories`). Each entry carries a
     /// per-asset instance_id, the GameParams scope/category/subcategory parsed
     /// from the mount's model path, and a column-major world-space transform
-    /// in metres (native × 15).
+    /// in metres (native × 15). A laser or wave-emitter mount also carries
+    /// `kind` (`phaser_laser` / `charge_laser` / `axis_laser` / `wave`, see
+    /// [`crate::game_params::types::WeaponKind`]); lasers sit in `turrets`,
+    /// wave emitters in `torpedoes` (their GameParams species).
     ///
     /// Emits regardless of the configured [`AccessoryMode`] so a hull-only GLB
     /// export can still produce a complete placement manifest.
@@ -1982,6 +1986,13 @@ impl ShipModelContext {
                 && let Some(obj) = entry.as_object_mut()
             {
                 obj.insert("ammo_ids".to_string(), json!(mount.ammo_list));
+            }
+            // `kind` tells a laser or a wave emitter from a gun or a torpedo
+            // tube of the same `species`; absent on every ordinary mount.
+            if let Some(kind) = mount.kind
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert("kind".to_string(), json!(kind.as_str()));
             }
 
             if !mount.air_ops_nodes.is_empty() {
@@ -2535,6 +2546,9 @@ struct ResolvedMount {
     mount_armor: Option<crate::game_params::types::ArmorMap>,
     /// Mount species from GameParams `typeinfo.species`.
     species: Option<crate::game_params::types::MountSpecies>,
+    /// What a laser / wave-emitter mount fires (`None` for ordinary mounts);
+    /// the placements JSON `kind`.
+    kind: Option<crate::game_params::types::WeaponKind>,
     /// Per-vertex barrel pitch configuration (if pitchDeadZones applies).
     barrel_pitch: Option<super::gltf_export::BarrelPitch>,
     /// Full GameParams model path, e.g.

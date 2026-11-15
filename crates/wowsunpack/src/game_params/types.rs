@@ -952,6 +952,52 @@ impl MountSpecies {
     }
 }
 
+/// What a non-gun weapon mount fires, from the GameParams component type
+/// that holds it. Event ships carry laser and wave emitters whose
+/// `typeinfo.species` is the same as a gun's or a torpedo tube's (`Main`,
+/// `Torpedo`), so the species alone cannot tell them apart.
+///
+/// `None` on a mount (see [`MountPoint::kind`]) is an ordinary mount of its
+/// species: a gun, a torpedo tube, a launcher, a director, ...
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub enum WeaponKind {
+    /// `phaserLasers` (Star Trek and Bermuda event ships).
+    PhaserLaser,
+    /// `chargeLasers` (Halloween 2020).
+    ChargeLaser,
+    /// `axisLaser` (Halloween 2020): fixed on the ship's axis.
+    AxisLaser,
+    /// `waves` (Halloween 2020): a wave emitter.
+    Wave,
+}
+
+impl WeaponKind {
+    /// The kind a component type's mounts carry, `None` for ordinary
+    /// weapon and accessory components.
+    pub fn from_component_type(ct: super::keys::ComponentType) -> Option<Self> {
+        use super::keys::ComponentType;
+        match ct {
+            ComponentType::PhaserLasers => Some(Self::PhaserLaser),
+            ComponentType::ChargeLasers => Some(Self::ChargeLaser),
+            ComponentType::AxisLaser => Some(Self::AxisLaser),
+            ComponentType::Waves => Some(Self::Wave),
+            _ => None,
+        }
+    }
+
+    /// The placements-JSON `kind` value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PhaserLaser => "phaser_laser",
+            Self::ChargeLaser => "charge_laser",
+            Self::AxisLaser => "axis_laser",
+            Self::Wave => "wave",
+        }
+    }
+}
+
 /// A single mount point (hardpoint) within a ship component.
 ///
 /// Each ship component (artillery, atba, etc.) has one or more mount points
@@ -985,6 +1031,10 @@ pub struct MountPoint {
     /// drag, fuze, ricochet, alpha damage, ...) — see [`Projectile`].
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
     ammo_list: Vec<String>,
+    /// What the mount fires when it is not an ordinary mount of its species
+    /// (a laser or a wave emitter), from the component type that holds it.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    kind: Option<WeaponKind>,
 }
 
 impl MountPoint {
@@ -996,6 +1046,7 @@ impl MountPoint {
             species: None,
             pitch_dead_zones: Vec::new(),
             ammo_list: Vec::new(),
+            kind: None,
         }
     }
 
@@ -1007,7 +1058,19 @@ impl MountPoint {
         pitch_dead_zones: Vec<[f32; 4]>,
         ammo_list: Vec<String>,
     ) -> Self {
-        Self { hp_name, model_path, mount_armor, species, pitch_dead_zones, ammo_list }
+        Self { hp_name, model_path, mount_armor, species, pitch_dead_zones, ammo_list, kind: None }
+    }
+
+    /// The same mount with `kind` set.
+    pub fn with_kind(mut self, kind: Option<WeaponKind>) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// What the mount fires when it is a laser or a wave emitter; `None`
+    /// for an ordinary mount of its species.
+    pub fn kind(&self) -> Option<WeaponKind> {
+        self.kind
     }
 
     pub fn hp_name(&self) -> &str {

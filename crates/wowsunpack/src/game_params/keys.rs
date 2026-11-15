@@ -22,21 +22,24 @@ pub const UC_TYPE_SECONDARY_WEAPONS: &str = "_SecondaryWeapons";
 
 // Component type keys (inside "components" dict).
 //
-// All known sub-keys WG uses across the corpus: 28 of them. The 13
-// listed here are the ones that carry actual `HP_<id>.{model,armor,…}`
-// hardpoints in any production / event ship. The other 15
-// (`abilities` for non-mount ones, `engine`, `airSupport`,
-// `flightControl`, `fighter`, `diveBomber`, `torpedoBomber`,
-// `skipBomber`, `pinger`, `wcs`, `specials`, `innateSkills`,
-// `axisLaser`, `chargeLasers`, `waves`) are gameplay-only —
-// modifiers, plane definitions, weapon-control trees, water effects,
-// etc. — and were verified to never expose `HP_*` subkeys in any
-// Vehicle's component dict, so adding them here would be no-ops.
+// Build 13533378 uses 30 sub-keys across the corpus. The 16 listed here
+// carry mounts with a `model`: `HP_<id>` keys on production ships, and on
+// event ships also node-list mounts (a non-`HP_` key such as `Gun_1` whose
+// `nodes` list names the hardpoints, see `extract_mounts`). The other 14
+// (`engine`, `airSupport`, `fireControl`, `flightControl`, `fighter`,
+// `diveBomber`, `torpedoBomber`, `skipBomber`, `pinger`, `wcs`,
+// `specials`, `innateSkills`, `shield`, `visualCustomizations`) hold no
+// mounts: modifiers, plane definitions, weapon-control trees, shields.
 //
 // `abilities` IS in this list because event ships (Amagi H2020,
 // raider consumable variants) use `A_Abilities.HP_XGS_*` to anchor
 // special-ability launchers. They have model paths and route to
 // `accessories[]` via species=None.
+//
+// `waves`, `chargeLasers` and `axisLaser` are the Halloween 2020 weapons
+// (`PXSB103_France_H2020`, `PXSD103_Oland_H2020`): node-list mounts in the
+// `_PrimaryWeapons` modules, `typeinfo.species` Torpedo (waves) or Main
+// (lasers). Their placements carry a `kind` (see [`WeaponKind`]).
 pub const COMP_HULL: &str = "hull";
 pub const COMP_ARTILLERY: &str = "artillery";
 pub const COMP_ATBA: &str = "atba";
@@ -50,6 +53,9 @@ pub const COMP_DEPTH_CHARGES: &str = "depthCharges";
 pub const COMP_MISSILES: &str = "missiles";
 pub const COMP_PHASER_LASERS: &str = "phaserLasers";
 pub const COMP_ABILITIES: &str = "abilities";
+pub const COMP_WAVES: &str = "waves";
+pub const COMP_CHARGE_LASERS: &str = "chargeLasers";
+pub const COMP_AXIS_LASER: &str = "axisLaser";
 
 /// Typed representation of component type keys.
 ///
@@ -111,6 +117,20 @@ pub enum ComponentType {
     /// Harmless to enumerate on production ships (no `HP_*` keys).
     #[cfg_attr(feature = "serde", serde(rename = "abilities"))]
     Abilities,
+    /// Wave emitters (`PXSD103_Oland_H2020.A_WaveArtillery.Gun_1`): node-list
+    /// mounts with `typeinfo.species == "Torpedo"` that fire a wave
+    /// projectile (`PXPW*`). Rotate like a gun (`horizSector`,
+    /// `rotationSpeed`).
+    #[cfg_attr(feature = "serde", serde(rename = "waves"))]
+    Waves,
+    /// Charge lasers (`PXSB103_France_H2020.A_Lasers.Gun_1`): laser turrets
+    /// with a charge time, `typeinfo.species == "Main"`.
+    #[cfg_attr(feature = "serde", serde(rename = "chargeLasers"))]
+    ChargeLasers,
+    /// Axis lasers (`PXSD103_Oland_H2020.Y_Lasers.Gun_1`): a laser fixed on
+    /// the ship's axis (`horizSector [0, 0]`), `typeinfo.species == "Main"`.
+    #[cfg_attr(feature = "serde", serde(rename = "axisLaser"))]
+    AxisLaser,
 }
 
 impl ComponentType {
@@ -129,6 +149,9 @@ impl ComponentType {
         Self::Missiles,
         Self::PhaserLasers,
         Self::Abilities,
+        Self::Waves,
+        Self::ChargeLasers,
+        Self::AxisLaser,
     ];
 
     /// The raw string key used in GameParams dictionaries.
@@ -147,6 +170,9 @@ impl ComponentType {
             Self::Missiles => "missiles",
             Self::PhaserLasers => "phaserLasers",
             Self::Abilities => "abilities",
+            Self::Waves => "waves",
+            Self::ChargeLasers => "chargeLasers",
+            Self::AxisLaser => "axisLaser",
         }
     }
 }
@@ -167,6 +193,9 @@ impl std::fmt::Display for ComponentType {
             Self::Missiles => write!(f, "Missiles"),
             Self::PhaserLasers => write!(f, "Phaser Lasers"),
             Self::Abilities => write!(f, "Abilities"),
+            Self::Waves => write!(f, "Waves"),
+            Self::ChargeLasers => write!(f, "Charge Lasers"),
+            Self::AxisLaser => write!(f, "Axis Laser"),
         }
     }
 }
@@ -186,6 +215,9 @@ pub const ALL_COMPONENT_TYPES: &[&str] = &[
     COMP_MISSILES,
     COMP_PHASER_LASERS,
     COMP_ABILITIES,
+    COMP_WAVES,
+    COMP_CHARGE_LASERS,
+    COMP_AXIS_LASER,
 ];
 
 /// Component types that have 3D models (mounted on hull hardpoints).
@@ -203,6 +235,9 @@ pub const MODEL_COMPONENT_TYPES: &[&str] = &[
     COMP_MISSILES,
     COMP_PHASER_LASERS,
     COMP_ABILITIES,
+    COMP_WAVES,
+    COMP_CHARGE_LASERS,
+    COMP_AXIS_LASER,
 ];
 
 // Data field keys
