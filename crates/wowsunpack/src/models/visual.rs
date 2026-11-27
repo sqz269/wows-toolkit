@@ -457,8 +457,24 @@ impl VisualPrototype {
     /// yaw and 2.9 native units aft), while its world is the skin's shared
     /// mirror. Baking that local moved and yawed a submarine's whole
     /// skinned hull. Ancestors whose matrix is exactly the identity are
-    /// skipped, so a root BlendBone under identity nodes (every surface
-    /// ship's skinned hull part) returns its local bit for bit.
+    /// skipped, so a root BlendBone under identity nodes returns its local
+    /// bit for bit.
+    ///
+    /// Census over every VisualPrototype of build 13533378's assets.bin
+    /// (37,059): 4,205 have a root BlendBone; 3,797 of them return their
+    /// local bit for bit, 408 do not. 205 of the 408 pass the rest bake's
+    /// gate (a Z-mirror BlendBone and a skinned render set): 77 ship hull
+    /// parts (28 submarine parts, and 49 surface ones: carriers' antenna
+    /// and deck parts, event-skin and port-vessel parts that also hang a
+    /// BlendBone under a pivot) and 128 other models. In each of the 77
+    /// hull parts every BlendBone's rest world equals the returned frame
+    /// within 1.1e-3, and the local returned before differed from it by
+    /// 0.08 or more; in each of the 205 the returned frame is nearer every
+    /// BlendBone's rest world than that local was (the farthest, 0.08, in
+    /// the character skeletons of animated accessories). So their bake
+    /// moves onto the skin's shared bind frame. The rest bake runs only in
+    /// the ship-hull exports (whole-ship GLB, hull meshes); a single-model
+    /// export's skinned bake reads its palette's rest frame instead.
     pub fn find_root_blendbone_rest_matrix(&self, strings: &StringsSection<'_>) -> Option<[f32; 16]> {
         let count = self.nodes.matrices.len();
         let mut is_blendbone = vec![false; count];
