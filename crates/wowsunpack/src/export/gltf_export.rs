@@ -3866,7 +3866,7 @@ fn decode_render_set_primitive(
         flip_triangle_winding(&mut indices);
         skin_mirror_baked = true;
     } else if bake_rest_skin && !keep_skin_after_bake && rs.skinned && zmirror_skin {
-        if let Some(mirror) = db.and_then(|db| visual.find_root_blendbone_local_matrix(&db.strings)) {
+        if let Some(mirror) = db.and_then(|db| visual.find_root_blendbone_rest_matrix(&db.strings)) {
             let gltf_mirror = negate_z_transform(mirror);
             transform_positions_normals(&mut verts.positions, &mut verts.normals, &gltf_mirror);
             // A det<0 bake inverts triangle orientation IN THE DATA
@@ -4118,7 +4118,7 @@ fn collect_primitives(
         // baked mirror's orientation inversion.
         let mut skin_mirror_baked = false;
         if bake_rest_skin && rs.skinned && zmirror_skin {
-            if let Some(mirror) = db.and_then(|db| visual.find_root_blendbone_local_matrix(&db.strings)) {
+            if let Some(mirror) = db.and_then(|db| visual.find_root_blendbone_rest_matrix(&db.strings)) {
                 let gltf_mirror = negate_z_transform(mirror);
                 transform_positions_normals(&mut verts.positions, &mut verts.normals, &gltf_mirror);
                 // A det<0 bake inverts triangle orientation IN THE DATA
@@ -6465,7 +6465,7 @@ pub fn collect_hull_meshes(
         }
         // Rest-frame bake for Z-mirror skinned hull parts (see gate above).
         if zmirror_skin && rs.skinned {
-            if let Some(mirror) = visual.find_root_blendbone_local_matrix(&db.strings) {
+            if let Some(mirror) = visual.find_root_blendbone_rest_matrix(&db.strings) {
                 let gltf_mirror = negate_z_transform(mirror);
                 transform_positions_normals(&mut verts.positions, &mut verts.normals, &gltf_mirror);
                 // Baked det<0 mirror inverts triangle orientation in the

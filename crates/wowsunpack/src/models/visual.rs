@@ -439,16 +439,27 @@ impl VisualPrototype {
         None
     }
 
-    /// Local matrix of the ROOT `*_BlendBone` — the topmost BlendBone in
-    /// the skeleton (no BlendBone ancestor). This is the SHARED bind
-    /// frame of the whole skin: for Z-mirror-authored skins it is the
-    /// pure mirror (`diag(1,1,-1)`, zero translation) that maps stored
-    /// vertices into model space at rest.
+    /// Rest WORLD matrix of the ROOT `*_BlendBone` — the topmost BlendBone
+    /// in the skeleton (no BlendBone ancestor), composed with its
+    /// ancestors. This is the SHARED bind frame of the whole skin: for
+    /// Z-mirror-authored skins it is the pure mirror (`diag(1,1,-1)`, zero
+    /// translation) that maps stored vertices into model space at rest.
     /// `find_any_blendbone_local_matrix` is only safe for the det SIGN
     /// (uniform across the set) — child BlendBones (articulated
     /// sub-bones: animated-hull faces, flippers) carry their own rest
     /// offsets and must NOT be used as a rest-bake frame.
-    pub fn find_root_blendbone_local_matrix(&self, strings: &StringsSection<'_>) -> Option<[f32; 16]> {
+    ///
+    /// The WORLD, not the local: a BlendBone hung under a pivot node that
+    /// is not itself a BlendBone (a submarine's caps, hydroplanes,
+    /// periscopes and rudders: `Root -> Cap_01 -> Cap_01_BlendBone`) has
+    /// no BlendBone ancestor, so it counts as a root, and its local is the
+    /// inverse of the pivot's rest offset (Cap_01_BlendBone: a 13-degree
+    /// yaw and 2.9 native units aft), while its world is the skin's shared
+    /// mirror. Baking that local moved and yawed a submarine's whole
+    /// skinned hull. Ancestors whose matrix is exactly the identity are
+    /// skipped, so a root BlendBone under identity nodes (every surface
+    /// ship's skinned hull part) returns its local bit for bit.
+    pub fn find_root_blendbone_rest_matrix(&self, strings: &StringsSection<'_>) -> Option<[f32; 16]> {
         let count = self.nodes.matrices.len();
         let mut is_blendbone = vec![false; count];
         for (i, &name_id) in self.nodes.name_map_name_ids.iter().enumerate() {
@@ -480,10 +491,32 @@ impl VisualPrototype {
                 cur = parent;
             }
             if root {
-                return Some(self.nodes.matrices[node_idx].0);
+                return Some(self.compose_rest_world(node_idx));
             }
         }
         None
+    }
+
+    /// `node_idx`'s local composed with every ancestor's, skipping the
+    /// ancestors whose matrix is exactly the identity (so a node under
+    /// identity ancestors returns its local unchanged, bit for bit).
+    fn compose_rest_world(&self, node_idx: usize) -> [f32; 16] {
+        const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let count = self.nodes.matrices.len();
+        let mut result = self.nodes.matrices[node_idx].0;
+        let mut cur = node_idx;
+        for _ in 0..count {
+            let parent = match self.nodes.parent_ids.get(cur) {
+                Some(&p) if p != 0xFFFF && (p as usize) < count => p as usize,
+                _ => break,
+            };
+            let m = &self.nodes.matrices[parent].0;
+            if *m != IDENTITY {
+                result = mat4_mul(m, &result);
+            }
+            cur = parent;
+        }
+        result
     }
 
     /// Check whether `node_idx` is a descendant of `ancestor_idx` in the
