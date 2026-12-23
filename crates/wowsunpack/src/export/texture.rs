@@ -961,17 +961,83 @@ pub fn bake_tiledland_albedo_for_path_id(
     bake_tiledland_albedo(&mat, vfs, db, self_id_index, max_size)
 }
 
+/// The per-material constants of the TILEDLAND overlay blend, one value per
+/// blend channel. The defaults are the shader's own `$Globals` initialisers.
+#[derive(Clone, Copy, Debug)]
+struct TiledlandOverlay {
+    opacity: [f32; 4],
+    depth: [f32; 4],
+}
+
+impl Default for TiledlandOverlay {
+    fn default() -> Self {
+        Self { opacity: [0.4; 4], depth: [0.0; 4] }
+    }
+}
+
+/// `g_gammaCorrection`: the shader linearises the sampled colours with this power.
+const TILEDLAND_GAMMA: f32 = 2.2;
+
+/// One pixel of the TILEDLAND albedo, as the `pbs_tiled/landscape_*` pixel
+/// shaders compute it (all of them share this part; the MOSS, SAND and SNOW
+/// variants differ only in their lighting).
+///
+/// - `blend`: the blend map's RGB. The fourth layer's weight is what is left,
+///   `1 - r - g - b`; the map's alpha is an occlusion term, not a weight.
+/// - `tiles`: the four AHArray samples, colour in RGB and height in alpha. The
+///   heights sharpen the blend: `w = sat(weight * height)^8`, normalised.
+/// - `overlay`: the ODMap colour, laid over the tiles by
+///   `sat(h * (2d + 1) - d) * opacity`.
+/// - `brightness`: `RNBMap.b`, a multiplier where 0.5 is neutral.
+///
+/// All inputs and the result are display-encoded, 0..1.
+fn tiledland_albedo_pixel(
+    blend: [f32; 3],
+    tiles: [[f32; 4]; 4],
+    overlay: Option<[f32; 3]>,
+    params: TiledlandOverlay,
+    brightness: f32,
+) -> [f32; 3] {
+    let weights = [blend[0], blend[1], blend[2], (1.0 - blend[0] - blend[1] - blend[2]).max(0.0)];
+    let mut sharp = [0.0f32; 4];
+    for i in 0..4 {
+        let bias = if i == 3 { 0.01 } else { 0.0 };
+        sharp[i] = ((weights[i] * tiles[i][3]).clamp(0.0, 1.0) + bias).powi(8);
+    }
+    let sum: f32 = sharp.iter().sum();
+    for w in &mut sharp {
+        *w /= sum;
+    }
+    let mixed = |per_layer: [f32; 4]| -> f32 { (0..4).map(|i| per_layer[i] * sharp[i]).sum() };
+
+    let height = mixed([tiles[0][3], tiles[1][3], tiles[2][3], tiles[3][3]]);
+    let depth = mixed(params.depth);
+    let cover = (height * (2.0 * depth + 1.0) - depth).clamp(0.0, 1.0) * mixed(params.opacity);
+
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let linear = |v: f32| v.powf(TILEDLAND_GAMMA);
+        let tile = mixed([linear(tiles[0][c]), linear(tiles[1][c]), linear(tiles[2][c]), linear(tiles[3][c])]);
+        let land = overlay.map_or(tile, |o| tile + cover * (linear(o[c]) - tile));
+        out[c] = (2.0 * brightness * land).clamp(0.0, 1.0).powf(1.0 / TILEDLAND_GAMMA);
+    }
+    out
+}
+
 /// Bake a TILEDLAND terrain albedo texture from MFM material properties.
 ///
-/// The TILEDLAND shader composites 4 tile layers from a shared atlas texture,
-/// weighted by the RGBA channels of a blend map. Parameters:
-/// - `AHArray`: texture array atlas (Albedo/Height), each layer is a tile material
-/// - `blendMap`: per-pixel RGBA blend weights selecting which atlas layers to use
+/// Evaluates the shader's albedo (see [`tiledland_albedo_pixel`]) over the
+/// model's UV square:
+/// - `AHArray`: texture array atlas (albedo + height), each layer is a tile material
+/// - `blendMap`: per-pixel weights of the first three layers
 /// - `g_tilesIndex`: vec4 of 4 atlas layer indices (one per blend channel)
-/// - `g_tilesScale`: float UV tiling scale for atlas sampling
+/// - `g_tilesScale`: UV tiling scale for atlas sampling. The per-vertex scale of
+///   `g_autoScaleTiles` is not known here and is taken as 1.
+/// - `ODMap`, `RNBMap`: overlay colour and brightness, both in the mesh UV square
 ///
-/// Note: ODMap is intentionally NOT applied — it requires g_overlayOpacity/g_overlayDepth
-/// shader parameters for correct blending, and naive multiplication darkens the result.
+/// `addSheenTintColor` is NOT part of the albedo. The MOSS shaders use it only as
+/// the colour of a sheen lobe in direct sunlight, weighted by `sheenTint`; mixing
+/// it in here painted whole islands one flat lime green.
 ///
 /// Returns PNG bytes of the baked albedo texture at the blend map's resolution.
 pub fn bake_tiledland_albedo(
@@ -986,109 +1052,60 @@ pub fn bake_tiledland_albedo(
     let blend_hash = mat.get_texture_hash("blendMap")?;
     let tiles_index = mat.get_vec4("g_tilesIndex")?;
     let tiles_scale = mat.get_float("g_tilesScale").unwrap_or(16.0);
+    let defaults = TiledlandOverlay::default();
+    let params = TiledlandOverlay {
+        opacity: mat.get_vec4("g_overlayOpacity").unwrap_or(defaults.opacity),
+        depth: mat.get_vec4("g_overlayDepth").unwrap_or(defaults.depth),
+    };
 
-    // Optional sheen tint color — the TILEDLAND shader uses this to add vegetation
-    // coloring (e.g. green tint) on top of the otherwise earth-tone atlas tiles.
-    let sheen_tint = mat.get_vec4("addSheenTintColor");
-    let sheen_amount = mat.get_float("sheen").unwrap_or(0.0);
+    let load_image = |hash: u64| -> Option<RgbaImage> {
+        let bytes = load_texture_by_hash(vfs, db, self_id_index, hash, None)?;
+        let dds = image_dds::ddsfile::Dds::read(&mut Cursor::new(&bytes)).ok()?;
+        image_dds::image_from_dds(&dds, 0).ok()
+    };
+    let blend_img = load_image(blend_hash)?;
+    let overlay_img = mat.get_texture_hash("ODMap").and_then(&load_image);
+    let rnb_img = mat.get_texture_hash("RNBMap").and_then(&load_image);
 
-    // Load and decode the tile atlas (array texture).
+    // Output size: the blend map resolution (typically 512-1024).
+    let (out_w, out_h) = blend_img.dimensions();
+
+    // Load the tile atlas (array texture). One output pixel covers many tile
+    // texels, so take the mip whose texels are about that size.
     let ah_dds_bytes = load_texture_by_hash(vfs, db, self_id_index, ah_hash, None)?;
     let ah_dds = image_dds::ddsfile::Dds::read(&mut Cursor::new(&ah_dds_bytes)).ok()?;
-    let num_layers = ah_dds.get_num_array_layers().max(1);
-    // Decode only mip 0 of all layers.
-    let ah_surface = SurfaceRgba8::decode_layers_mipmaps_dds(&ah_dds, 0..num_layers, 0..1).ok()?;
+    let texels_per_pixel = ah_dds.get_width() as f32 * tiles_scale / out_w as f32;
+    let mip = (texels_per_pixel.max(1.0).log2().floor() as u32).min(ah_dds.get_num_mipmap_levels().max(1) - 1);
+    let mut tile_layers: Vec<RgbaImage> = Vec::with_capacity(4);
+    for idx in tiles_index {
+        let layer = (idx.max(0.0) as u32).min(ah_dds.get_num_array_layers().max(1) - 1);
+        let surface = SurfaceRgba8::decode_layers_mipmaps_dds(&ah_dds, layer..layer + 1, mip..mip + 1).ok()?;
+        tile_layers.push(surface.get_image(0, 0, 0)?);
+    }
 
-    // Extract the 4 tile layers we need.
-    let layer_indices: [u32; 4] =
-        [tiles_index[0] as u32, tiles_index[1] as u32, tiles_index[2] as u32, tiles_index[3] as u32];
-    let tile_w = ah_surface.width;
-    let tile_h = ah_surface.height;
-
-    let tile_layers: Vec<Option<RgbaImage>> =
-        layer_indices.iter().map(|&idx| ah_surface.get_image(idx, 0, 0)).collect();
-
-    // Load and decode the blend map.
-    let blend_dds_bytes = load_texture_by_hash(vfs, db, self_id_index, blend_hash, None)?;
-    let blend_img = {
-        let dds = image_dds::ddsfile::Dds::read(&mut Cursor::new(&blend_dds_bytes)).ok()?;
-        image_dds::image_from_dds(&dds, 0).ok()?
+    // Nearest texel of `img` at a UV inside the unit square.
+    let sample = |img: &RgbaImage, u: f32, v: f32| -> [f32; 4] {
+        let x = ((u * img.width() as f32) as u32).min(img.width() - 1);
+        let y = ((v * img.height() as f32) as u32).min(img.height() - 1);
+        img.get_pixel(x, y).0.map(|c| c as f32 / 255.0)
     };
-    let blend_w = blend_img.width();
-    let blend_h = blend_img.height();
 
-    // Determine output size: use blend map resolution (typically 512-1024).
-    let out_w = blend_w;
-    let out_h = blend_h;
-
-    // Bake: for each output pixel, sample blend weights and composite tile layers.
     let mut output = RgbaImage::new(out_w, out_h);
-
     for py in 0..out_h {
         for px in 0..out_w {
-            let blend_pixel = blend_img.get_pixel(px, py);
-            let weights = [
-                blend_pixel[0] as f32 / 255.0, // R → layer 0
-                blend_pixel[1] as f32 / 255.0, // G → layer 1
-                blend_pixel[2] as f32 / 255.0, // B → layer 2
-                blend_pixel[3] as f32 / 255.0, // A → layer 3
-            ];
-
-            // Normalize weights so they sum to 1. If all zero, use equal weights.
-            let sum: f32 = weights.iter().sum();
-            let norm = if sum > 0.001 {
-                [weights[0] / sum, weights[1] / sum, weights[2] / sum, weights[3] / sum]
-            } else {
-                [0.25, 0.25, 0.25, 0.25]
-            };
-
-            // UV in blend map space [0..1], then tile with g_tilesScale.
-            let u = px as f32 / out_w as f32;
-            let v = py as f32 / out_h as f32;
-            let tile_u = (u * tiles_scale).fract();
-            let tile_v = (v * tiles_scale).fract();
-
-            // Sample each tile layer and blend.
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-
-            for (i, layer_img) in tile_layers.iter().enumerate() {
-                if norm[i] < 0.001 {
-                    continue;
-                }
-                if let Some(img) = layer_img {
-                    let tx = ((tile_u * tile_w as f32) as u32).min(tile_w - 1);
-                    let ty = ((tile_v * tile_h as f32) as u32).min(tile_h - 1);
-                    let p = img.get_pixel(tx, ty);
-                    r += p[0] as f32 * norm[i];
-                    g += p[1] as f32 * norm[i];
-                    b += p[2] as f32 * norm[i];
-                }
-            }
-
-            // Apply addSheenTintColor — the TILEDLAND shader uses this to add
-            // vegetation coloring (green tint) on top of the earth-tone atlas tiles.
-            // We lerp toward the tint color by the sheen amount.
-            if let Some(tint) = sheen_tint
-                && sheen_amount > 0.0
-            {
-                let t = sheen_amount;
-                r = r * (1.0 - t) + (tint[0] * 255.0) * t;
-                g = g * (1.0 - t) + (tint[1] * 255.0) * t;
-                b = b * (1.0 - t) + (tint[2] * 255.0) * t;
-            }
-
-            output.put_pixel(
-                px,
-                py,
-                image_dds::image::Rgba([
-                    r.clamp(0.0, 255.0) as u8,
-                    g.clamp(0.0, 255.0) as u8,
-                    b.clamp(0.0, 255.0) as u8,
-                    255,
-                ]),
-            );
+            let u = (px as f32 + 0.5) / out_w as f32;
+            let v = (py as f32 + 0.5) / out_h as f32;
+            let blend = sample(&blend_img, u, v);
+            let (tile_u, tile_v) = ((u * tiles_scale).fract(), (v * tiles_scale).fract());
+            let tiles = [0, 1, 2, 3].map(|i| sample(&tile_layers[i], tile_u, tile_v));
+            let overlay = overlay_img.as_ref().map(|img| {
+                let o = sample(img, u, v);
+                [o[0], o[1], o[2]]
+            });
+            let brightness = rnb_img.as_ref().map_or(0.5, |img| sample(img, u, v)[2]);
+            let c = tiledland_albedo_pixel([blend[0], blend[1], blend[2]], tiles, overlay, params, brightness);
+            let byte = |v: f32| (v * 255.0).round() as u8;
+            output.put_pixel(px, py, image_dds::image::Rgba([byte(c[0]), byte(c[1]), byte(c[2]), 255]));
         }
     }
 
@@ -1953,6 +1970,31 @@ mod tests {
         use image_dds::image::ImageReader;
         let img = ImageReader::new(Cursor::new(png)).with_guessed_format().unwrap().decode().unwrap();
         img.into_rgba8().pixels().map(|p| p.0).collect()
+    }
+
+    #[test]
+    fn tiledland_fourth_layer_takes_what_the_blend_map_leaves() {
+        let tiles = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.5, 0.5, 0.5, 1.0]];
+        let params = TiledlandOverlay::default();
+        let rest = tiledland_albedo_pixel([0.0; 3], tiles, None, params, 0.5);
+        assert!(rest.iter().all(|c| (c - 0.5).abs() < 1e-3), "{rest:?}");
+        let first = tiledland_albedo_pixel([1.0, 0.0, 0.0], tiles, None, params, 0.5);
+        assert!(first[0] > 0.999 && first[1] < 0.01, "{first:?}");
+    }
+
+    #[test]
+    fn tiledland_overlay_follows_opacity_and_height() {
+        let params = TiledlandOverlay { opacity: [1.0; 4], depth: [0.0; 4] };
+        let tile = |height: f32| [[0.2, 0.2, 0.2, height]; 4];
+        let red = Some([0.8, 0.0, 0.0]);
+        let covered = tiledland_albedo_pixel([1.0, 0.0, 0.0], tile(1.0), red, params, 0.5);
+        assert!((covered[0] - 0.8).abs() < 1e-3 && covered[1] < 1e-3, "{covered:?}");
+        // The overlay needs height: a hollow keeps the tile.
+        let hollow = tiledland_albedo_pixel([1.0, 0.0, 0.0], tile(0.0), red, params, 0.5);
+        assert!((hollow[0] - 0.2).abs() < 1e-3, "{hollow:?}");
+        // RNBMap.b darkens: a quarter is half the light.
+        let dark = tiledland_albedo_pixel([1.0, 0.0, 0.0], tile(0.0), red, params, 0.25);
+        assert!((dark[0].powf(2.2) / 0.2f32.powf(2.2) - 0.5).abs() < 1e-3, "{dark:?}");
     }
 
     #[test]
